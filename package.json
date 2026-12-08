@@ -1,6 +1,6 @@
 {
   "name": "timetopost",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Command line for TimeToPost: log in, list connected accounts, create drafts, schedule posts and approve drafts from your terminal or scripts.",
   "type": "module",
   "license": "MIT",
