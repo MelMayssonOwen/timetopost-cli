@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { Api, CliError } from './api.js';
@@ -14,7 +15,8 @@ import { browserLogin } from './login.js';
 import { resolveMedia } from './media.js';
 import { parseAt } from './time.js';
 
-export const VERSION = '0.1.0';
+/** Read from package.json (two levels above dist/src) so it cannot drift. */
+export const VERSION: string = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
 
 export interface Io {
   env: Env;
@@ -276,6 +278,28 @@ async function cmdAccounts(c: Ctx): Promise<number> {
   return 0;
 }
 
+// ---- organization ----------------------------------------------------------
+
+/** Resolve and bind before account lookup, uploads, approval or any other write. */
+async function actingApi(c: Ctx): Promise<{ api: Api; org: { id: string; name: string } }> {
+  const { api } = await authedApi(c);
+  try {
+    const r = await api.request('GET', '/api/auth/me', undefined, AbortSignal.timeout(5000));
+    const org = r.ok ? r.data?.org : null;
+    if (typeof org?.id === 'string' && org.id.trim() && typeof org.name === 'string' && org.name.trim()) {
+      return { api: api.withOrganization(org.id), org: { id: org.id, name: org.name } };
+    }
+  } catch {
+    // Fail before dispatch; retrying this lookup cannot duplicate an action.
+  }
+  throw new CliError('Workspace could not be confirmed. No action was sent. Run `timetopost whoami` before retrying.');
+}
+
+function emitWrite(c: Ctx, org: { id: string; name: string }, data: any, human: () => string) {
+  const line = `org: ${oneLine(org.name)} (${org.id})`;
+  emit(c, { ...data, organization: org }, () => `${human()}\n${line}`);
+}
+
 // ---- draft / schedule ------------------------------------------------------
 
 async function readContent(c: Ctx): Promise<string> {
@@ -330,7 +354,7 @@ const postSummary = (p: any) => `${p?.id ?? '?'}  status=${p?.status ?? '?'}${p?
 
 async function cmdDraft(c: Ctx): Promise<number> {
   if (c.f.at) throw new UsageError('`draft` never schedules. Use `timetopost schedule --at ...`.');
-  const { api } = await authedApi(c);
+  const { api, org } = await actingApi(c);
   const body = await buildPostBody(c, api);
   const data = await api.post('/api/posts', body);
   const post = data?.post ?? data;
@@ -338,14 +362,14 @@ async function cmdDraft(c: Ctx): Promise<number> {
   if (status !== 'draft') {
     throw new CliError(`Safety check failed: the API returned status "${status || 'none'}" for a draft request (post ${post?.id}). Review it in the dashboard.`);
   }
-  emit(c, data, () => `Draft created: ${postSummary(post)}\nIt will not publish until you schedule or approve it.`);
+  emitWrite(c, org, data, () => `Draft created: ${postSummary(post)}\nIt will not publish until you schedule or approve it.`);
   return 0;
 }
 
 async function cmdSchedule(c: Ctx): Promise<number> {
   if (!c.f.at) throw new UsageError('`schedule` needs --at <ISO time>.');
   const at = parseAt(c.f.at, c.f.tz);
-  const { api } = await authedApi(c);
+  const { api, org } = await actingApi(c);
   let data: any;
   if (c.f.post) {
     data = await api.patch(`/api/posts/${encodeURIComponent(c.f.post)}`, { scheduledAt: at });
@@ -355,7 +379,7 @@ async function cmdSchedule(c: Ctx): Promise<number> {
     data = await api.post('/api/posts', body);
   }
   const post = data?.post ?? data;
-  emit(c, data, () => `Scheduled: ${postSummary({ ...post, scheduledAt: post?.scheduledAt ?? at })}`);
+  emitWrite(c, org, data, () => `Scheduled: ${postSummary({ ...post, scheduledAt: post?.scheduledAt ?? at })}`);
   return 0;
 }
 
@@ -405,7 +429,7 @@ async function cmdList(c: Ctx): Promise<number> {
 async function cmdApprove(c: Ctx): Promise<number> {
   const id = c.rest[0];
   if (!id) throw new UsageError('Usage: timetopost approve <id>');
-  const { api } = await authedApi(c);
+  const { api, org } = await actingApi(c);
   const body: Record<string, unknown> = {};
   if (c.f.at) body.scheduledFor = parseAt(c.f.at, c.f.tz);
   if (c.f.account?.length) body.accountIds = c.f.account;
@@ -421,7 +445,7 @@ async function cmdApprove(c: Ctx): Promise<number> {
     }
   }
   const data = await api.post(path, body);
-  emit(c, data, () => {
+  emitWrite(c, org, data, () => {
     const post = data?.post ?? data;
     const when = post?.scheduledAt ?? data?.scheduledAt;
     return `Approved ${id}${post?.id && post.id !== id ? ` (post ${post.id})` : ''}${when ? `, scheduled for ${when}` : ''}.`;

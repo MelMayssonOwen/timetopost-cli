@@ -21,6 +21,9 @@ let server: Server;
 let base: string;
 let reqs: Rec[] = [];
 let pkce: { challenge?: string } = {};
+let activeOrg = 'org_1';
+let switchOrgAfterWrite = false;
+let failOrgLookup = false;
 
 const GOOD = 'ttp_good';
 const accounts = {
@@ -66,7 +69,12 @@ before(async () => {
     }
     if (p === '/upload/k1') return json(req.headers.authorization ? 400 : 200, {});
     if (req.headers.authorization !== `Bearer ${GOOD}`) return json(401, { error: 'Unauthorized' });
-    if (p === '/api/auth/me') return json(200, { user: { email: 'mel@example.com' }, capabilities: ['read', 'draft'], canPublish: false });
+    if (p === '/api/auth/me') {
+      if (failOrgLookup) return json(503, { error: 'Workspace lookup unavailable' });
+      const id = (req.headers['x-ttp-org'] as string) || activeOrg;
+      return json(200, { user: { email: 'mel@example.com' }, org: { id, name: id === 'org_1' ? 'Personal' : 'Client' }, capabilities: ['read', 'draft'], canPublish: false });
+    }
+    if (switchOrgAfterWrite && req.method !== 'GET') activeOrg = 'client_org';
     if (p === '/api/integrations') return json(200, accounts);
     if (p === '/api/posts' && req.method === 'GET')
       return json(200, { posts: [
@@ -95,6 +103,9 @@ before(async () => {
 after(() => server.close());
 beforeEach(() => {
   reqs = [];
+  activeOrg = 'org_1';
+  switchOrgAfterWrite = false;
+  failOrgLookup = false;
 });
 
 async function cli(args: string[], opts: { env?: Record<string, string>; stdin?: string; tty?: boolean; hidden?: string } = {}) {
@@ -130,7 +141,8 @@ describe('basics', () => {
     assert.equal(h.code, 0);
     assert.match(h.out, /Usage: timetopost/);
     const v = await cli(['--version']);
-    assert.match(v.out, /^\d+\.\d+\.\d+/);
+    const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'));
+    assert.equal(v.out.trim(), pkg.version);
   });
   it('unknown command is a usage error (64)', async () => {
     const r = await cli(['bogus']);
@@ -243,11 +255,11 @@ describe('draft', () => {
   it('reads stdin and --file', async () => {
     let r = await cli(['draft', '--platform', 'twitter'], { env: authed, stdin: 'from stdin\n' });
     assert.equal(r.code, 0, r.err);
-    assert.equal(reqs.at(-1)!.body.content, 'from stdin');
+    assert.equal([...reqs].reverse().find((q) => q.method === 'POST')!.body.content, 'from stdin');
     const f = join(await mkdtemp(join(tmpdir(), 'ttpf-')), 'p.txt');
     await writeFile(f, 'from file');
     r = await cli(['draft', '--platform', 'twitter', '--file', f], { env: authed });
-    assert.equal(reqs.at(-1)!.body.content, 'from file');
+    assert.equal([...reqs].reverse().find((q) => q.method === 'POST')!.body.content, 'from file');
   });
   it('refuses --at and missing targets, and errors on unknown accounts', async () => {
     assert.equal((await cli(['draft', '--text', 'x', '--platform', 'twitter', '--at', '2031-01-01T00:00:00Z'], { env: authed })).code, 64);
@@ -317,4 +329,48 @@ describe('parseAt', () => {
     assert.equal(parseAt('2031-01-15T10:00', 'America/New_York', 0), '2031-01-15T15:00:00.000Z');
     assert.equal(parseAt('2031-07-15T10:00', 'America/New_York', 0), '2031-07-15T14:00:00.000Z');
   });
+});
+
+describe('organization line', () => {
+  for (const args of [
+    ['draft', '--text', 'hi', '--account', 'acme'],
+    ['schedule', '--post', 'p1', '--at', '2030-01-01T09:00:00Z'],
+    ['approve', 'd1'],
+  ]) it(`pins ${args[0]} to the checked org when the dashboard switches during its write`, async () => {
+    switchOrgAfterWrite = true;
+    const r = await cli([...args, '--json'], { env: authed });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(reqs[0].path, '/api/auth/me');
+    assert.ok(reqs.slice(1).length > 0);
+    assert.ok(reqs.slice(1).every(r => r.org === 'org_1'));
+    assert.deepEqual(JSON.parse(r.out).organization, { id: 'org_1', name: 'Personal' });
+  });
+
+  it('keeps an explicit --org override for both its preflight and write', async () => {
+    const r = await cli(['draft', '--text', 'hi', '--platform', 'twitter', '--org', 'client_org', '--json'], { env: authed });
+    assert.equal(r.code, 0, r.err);
+    assert.ok(reqs.every(r => r.org === 'client_org'));
+    assert.deepEqual(JSON.parse(r.out).organization, { id: 'client_org', name: 'Client' });
+  });
+
+  it('sends no draft when its workspace cannot be confirmed', async () => {
+    failOrgLookup = true;
+    const r = await cli(['draft', '--text', 'hi', '--platform', 'twitter'], { env: authed });
+    assert.notEqual(r.code, 0);
+    assert.equal(reqs.filter(r => r.method !== 'GET').length, 0);
+  });
+
+  for (const args of [
+    ['draft', '--text', 'hi', '--platform', 'twitter'],
+    ['schedule', '--post', 'p1', '--at', '2030-01-01T09:00:00Z'],
+    ['approve', 'd1'],
+  ]) {
+    it(`${args[0]} names the organization, also with --json`, async () => {
+      const r = await cli(args, { env: authed });
+      assert.equal(r.code, 0, r.err);
+      assert.match(r.out, /org: Personal \(org_1\)/);
+      const j = await cli([...args, '--json'], { env: authed });
+      assert.deepEqual(JSON.parse(j.out).organization, { id: 'org_1', name: 'Personal' });
+    });
+  }
 });

@@ -76,6 +76,9 @@ failure, `64` usage error.
 
 ## Safety
 
+`draft`, `schedule` and `approve` print the organization they acted on (`org:`, or `organization` with `--json`).
+They confirm that workspace before the action and bind all related requests to it. A dashboard workspace switch cannot redirect an action in progress. If the workspace cannot be confirmed, the command stops before making changes.
+
 - `draft` never sends a schedule time and aborts if the API ever reports a
   non-draft status.
 - A draft-only token can create drafts but gets a 403 on `schedule` and `approve`;

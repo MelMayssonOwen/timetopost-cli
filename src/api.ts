@@ -22,7 +22,12 @@ export class Api {
     private readonly orgId?: string
   ) {}
 
-  async request<T = any>(method: string, path: string, body?: unknown): Promise<ApiResponse<T>> {
+  withOrganization(orgId: string): Api {
+    if (this.orgId && this.orgId !== orgId) throw new CliError('Workspace lookup did not match the requested organization. No action was sent.');
+    return new Api(this.baseUrl, this.token, orgId);
+  }
+
+  async request<T = any>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<ApiResponse<T>> {
     const headers: Record<string, string> = { 'x-ttp-client': 'cli', Accept: 'application/json' };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     if (this.orgId) headers['x-ttp-org'] = this.orgId;
@@ -32,6 +37,7 @@ export class Api {
       res = await fetch(`${this.baseUrl}${path}`, {
         method,
         headers,
+        signal,
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
     } catch (err) {
